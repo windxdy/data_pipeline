@@ -1,0 +1,70 @@
+idx,id,old_intent_bucket,new_intent_bucket,note
+3,q000004,prompt_local_reasoning,prompt_local_reasoning,
+5,q000006,rule_application,rule_application,
+8,q000009,prompt_local_reasoning,prompt_local_reasoning,
+9,q000010,rule_application,rule_application,
+13,q000014,direct_lookup,direct_lookup,
+14,q000015,procedural_explanation,procedural_explanation,
+17,q000018,rule_application,rule_application,
+19,q000020,prompt_local_reasoning,comparison_tradeoff,better choice between linked list and unsorted array
+28,q000029,procedural_explanation,open_ended_synthesis,broad algorithm design question
+35,q000036,comparison_tradeoff,comparison_tradeoff,
+36,q000037,prompt_local_reasoning,procedural_explanation,network mechanism question rather than local derivation
+42,q000043,prompt_local_reasoning,comparison_tradeoff,UDP versus TCP better-choice question
+49,q000050,comparison_tradeoff,comparison_tradeoff,
+53,q000054,open_ended_synthesis,procedural_explanation,why-question about transport mechanism
+55,q000056,procedural_explanation,procedural_explanation,
+58,q000059,comparison_tradeoff,comparison_tradeoff,
+59,q000060,direct_lookup,direct_lookup,
+65,q000066,procedural_explanation,procedural_explanation,
+70,q000071,procedural_explanation,direct_lookup,asks role of beacon frames
+74,q000075,procedural_explanation,prompt_local_reasoning,concrete register-address prompt
+77,q000078,procedural_explanation,prompt_local_reasoning,code-fragment local reasoning
+87,q000088,comparison_tradeoff,comparison_tradeoff,
+89,q000090,procedural_explanation,procedural_explanation,
+93,q000094,direct_lookup,direct_lookup,
+99,q000100,procedural_explanation,rule_application,apply linear-independence criterion
+104,q000105,procedural_explanation,direct_lookup,query text appears noisy or truncated
+107,q000108,procedural_explanation,procedural_explanation,
+109,q000110,procedural_explanation,rule_application,apply derivative rule to find critical points
+110,q000111,procedural_explanation,procedural_explanation,
+114,q000115,procedural_explanation,rule_application,apply graph connectivity criterion
+116,q000117,open_ended_synthesis,open_ended_synthesis,
+118,q000119,procedural_explanation,direct_lookup,core principle definition
+123,q000124,prompt_local_reasoning,prompt_local_reasoning,
+124,q000125,open_ended_synthesis,prompt_local_reasoning,rich local system prompt with verification reasoning
+125,q000126,comparison_tradeoff,comparison_tradeoff,
+129,q000130,direct_lookup,direct_lookup,
+135,q000136,procedural_explanation,comparison_tradeoff,asks why one cipher is better than another
+139,q000140,procedural_explanation,comparison_tradeoff,evaluate performance-security tradeoff of ECB choice
+148,q000149,procedural_explanation,direct_lookup,definition of two standard properties
+155,q000156,comparison_tradeoff,comparison_tradeoff,
+161,q000162,direct_lookup,direct_lookup,
+162,q000163,direct_lookup,direct_lookup,
+173,q000174,open_ended_synthesis,open_ended_synthesis,
+175,q000176,direct_lookup,direct_lookup,
+178,q000179,open_ended_synthesis,open_ended_synthesis,
+186,q000187,procedural_explanation,procedural_explanation,
+189,q000190,comparison_tradeoff,comparison_tradeoff,
+195,q000196,procedural_explanation,comparison_tradeoff,strengths and weaknesses comparison
+196,q000197,procedural_explanation,open_ended_synthesis,mechanism plus modification proposal
+199,q000200,comparison_tradeoff,comparison_tradeoff,
+200,q000201,comparison_tradeoff,comparison_tradeoff,
+202,q000203,prompt_local_reasoning,prompt_local_reasoning,
+211,q000212,procedural_explanation,open_ended_synthesis,requires listing multiple methods
+212,q000213,procedural_explanation,procedural_explanation,
+214,q000215,procedural_explanation,procedural_explanation,
+216,q000217,procedural_explanation,open_ended_synthesis,asks for proposed method
+218,q000219,procedural_explanation,open_ended_synthesis,exploratory multi-point commentary
+228,q000229,procedural_explanation,procedural_explanation,
+230,q000231,procedural_explanation,open_ended_synthesis,design-style solution question
+235,q000236,comparison_tradeoff,comparison_tradeoff,
+237,q000238,procedural_explanation,comparison_tradeoff,differentiate constituency and dependency parsing
+241,q000242,open_ended_synthesis,open_ended_synthesis,
+242,q000243,procedural_explanation,open_ended_synthesis,bridge question across NLP and IR techniques
+247,q000248,open_ended_synthesis,procedural_explanation,focused mechanism question
+248,q000249,procedural_explanation,procedural_explanation,
+251,q000252,procedural_explanation,open_ended_synthesis,applications and benefits question
+252,q000253,procedural_explanation,open_ended_synthesis,applications and impact question
+256,q000257,procedural_explanation,procedural_explanation,
+259,q000260,procedural_explanation,procedural_explanation,

@@ -1,0 +1,16 @@
+# Small sample of linearrag cases where previous judge results looked too harsh
+oe-3
+oe-33
+oe-34
+oe-37
+oe-38
+oe-51
+oe-94
+oe-98
+oe-124
+oe-126
+oe-186
+oe-194
+oe-195
+oe-213
+oe-254

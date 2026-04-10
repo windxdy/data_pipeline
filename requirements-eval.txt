@@ -1,0 +1,4 @@
+openai>=1.65.4,<2
+tqdm>=4.67.1,<5
+huggingface_hub>=0.29.2,<1
+python-dotenv>=1.0.1,<2

@@ -1,0 +1,32 @@
+.env
+.venv/
+.deepeval/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*/__pycache__/
+
+# Large local datasets, models, experiment outputs, and logs.
+baseline/
+analysis/output/
+analysis_outputs/
+qasper/
+predictions/
+*.log
+
+# Keep lightweight experiment code and samples, but ignore generated runs and vendored deps.
+experiments/**/__pycache__/
+experiments/**/.venv/
+experiments/**/vendor/
+experiments/**/runs/
+experiments/**/runs_*/
+
+# Keep the download script plus small metadata/questions, but omit bulky corpora and caches.
+data/**/.cache/
+data/GraphRAG-Bench/Corpus
+data/GraphRAG-Bench/Question
+data/GraphRAG-Bench/textbooks/
+
+# Local caches.
+.pytest_cache/

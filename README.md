@@ -22,6 +22,8 @@ The official leaderboard could be found hereunder:
 ## 📚 Dataset
 It contains 5 question types spanning 16 disciplines and a corpus of 7 million words from 20 computer science textbooks. The structure of the dataset is shown below:
 
+This repository keeps the code, evaluator, scripts, and lightweight metadata in Git. The full corpus files and large experiment artifacts are intentionally not versioned here; use `python scripts/download_dataset.py --output-dir data/GraphRAG-Bench` to fetch the complete dataset from Hugging Face when needed.
+
 ### ❓ Question
 We defined five types of questions:
 - ![img.png](doc/Fill-in-blank.png)Fill-in-blank
@@ -101,4 +103,3 @@ If you find this repository helpful, please consider citing our paper:
   year={2025}
 }
 ```
-
