@@ -19,6 +19,7 @@ class ContextJudgeResponse(BaseModel):
     complementarity: float
     natural_question_likelihood: float
     visual_dependency_risk: float
+    cross_doc_consistency: float
     question_style: str
     why: str
 
@@ -28,6 +29,8 @@ class JudgedContext:
     candidate_id: str
     doc_id: str
     title: str
+    source_doc_ids: List[str]
+    source_titles: List[str]
     candidate_type: str
     section_paths: List[str]
     paragraph_uids: List[str]
@@ -38,6 +41,7 @@ class JudgedContext:
     complementarity: float
     natural_question_likelihood: float
     visual_dependency_risk: float
+    cross_doc_consistency: float
     overall_score: float
     question_style: str
     why: str
@@ -64,6 +68,8 @@ class ContextJudge:
             candidate_id=candidate.candidate_id,
             doc_id=candidate.doc_id,
             title=candidate.title,
+            source_doc_ids=candidate.source_doc_ids,
+            source_titles=candidate.source_titles,
             candidate_type=candidate.candidate_type,
             section_paths=candidate.section_paths,
             paragraph_uids=candidate.paragraph_uids,
@@ -74,6 +80,7 @@ class ContextJudge:
             complementarity=response.complementarity,
             natural_question_likelihood=response.natural_question_likelihood,
             visual_dependency_risk=response.visual_dependency_risk,
+            cross_doc_consistency=response.cross_doc_consistency,
             overall_score=overall_score,
             question_style=question_style,
             why=response.why.strip(),
@@ -94,6 +101,7 @@ def compute_overall_score(response: ContextJudgeResponse) -> float:
         + 0.30 * response.reasoning_potential
         + 0.22 * response.complementarity
         + 0.20 * response.natural_question_likelihood
+        + 0.12 * response.cross_doc_consistency
         - 0.25 * response.visual_dependency_risk
     )
     return max(0.0, min(1.0, score))
@@ -107,7 +115,9 @@ def build_context_judge_prompt(candidate: CandidateContext) -> str:
     return f"""You are judging whether a context is good for generating a high-quality QASPER-style question.
 
 Document title: {candidate.title}
-Document id: {candidate.doc_id}
+Anchor document id: {candidate.doc_id}
+Source document ids: {candidate.source_doc_ids}
+Source titles: {candidate.source_titles}
 Context type: {candidate.candidate_type}
 Section paths: {candidate.section_paths}
 
@@ -117,6 +127,7 @@ Evaluate the context on these dimensions from 0 to 1:
 3. complementarity: are the paragraphs complementary rather than repetitive?
 4. natural_question_likelihood: could a human naturally ask a meaningful question from this context?
 5. visual_dependency_risk: does the context depend on figures, tables, or missing visual references?
+6. cross_doc_consistency: if this context spans multiple documents, are they clearly in the same problem space and meaningfully connectable? If it is single-document, use 1.0.
 
 Return strict JSON only. Do not include markdown.
 
@@ -127,6 +138,7 @@ JSON schema:
   "complementarity": 0.0,
   "natural_question_likelihood": 0.0,
   "visual_dependency_risk": 0.0,
+  "cross_doc_consistency": 0.0,
   "question_style": "cross-section reasoning",
   "why": "Short explanation."
 }}
@@ -136,6 +148,7 @@ Use "question_style" values like:
 - "cross-section reasoning"
 - "semantic bridge reasoning"
 - "method-result reasoning"
+- "cross-document reasoning"
 
 Context:
 {texts}
@@ -147,6 +160,7 @@ def _default_question_style(candidate_type: str) -> str:
         "local_chain": "local reasoning",
         "section_bridge": "cross-section reasoning",
         "semantic_bridge": "semantic bridge reasoning",
+        "cross_doc_bridge": "cross-document reasoning",
     }
     return mapping.get(candidate_type, "multi-paragraph reasoning")
 

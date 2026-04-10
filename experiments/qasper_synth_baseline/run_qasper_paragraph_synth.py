@@ -3,7 +3,6 @@ import argparse
 import asyncio
 import httpx
 import json
-import math
 import os
 import random
 import re
@@ -13,7 +12,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 
@@ -26,14 +25,6 @@ if DEFAULT_VENDOR_DIR.exists():
     sys.path.append(str(DEFAULT_VENDOR_DIR))
 
 from dotenv import load_dotenv
-from pydantic import BaseModel
-
-from deepeval.metrics.utils import (
-    initialize_embedding_model,
-    initialize_model,
-    is_native_model,
-    trimAndLoadJson,
-)
 from deepeval.models import (
     DeepEvalBaseEmbeddingModel,
     DeepEvalBaseLLM,
@@ -41,21 +32,12 @@ from deepeval.models import (
 )
 from deepeval.synthesizer import Synthesizer
 from deepeval.synthesizer.config import EvolutionConfig, FiltrationConfig
-from deepeval.synthesizer.templates.template import FilterTemplate
 from openai import AsyncOpenAI, OpenAI
 from sentence_transformers import SentenceTransformer
 
 import context_builder as qasper_context_builder
 import context_judge as qasper_context_judge
 import context_selector as qasper_context_selector
-
-
-class ContextScore(BaseModel):
-    clarity: float
-    depth: float
-    structure: float
-    relevance: float
-
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*\}|\[.*\])\s*```", re.DOTALL)
 
@@ -390,20 +372,6 @@ class ParagraphChunk:
         return (self.doc_id, self.path)
 
 
-@dataclass
-class BuiltContext:
-    context_id: str
-    doc_id: str
-    title: str
-    seed_chunk_uid: str
-    seed_score: float
-    context_chunk_uids: List[str]
-    context_paths: List[str]
-    context_texts: List[str]
-    context_size: int
-    similarity_scores: List[float]
-
-
 def load_env() -> None:
     load_dotenv(REPO_ROOT / ".env")
     load_dotenv(SCRIPT_DIR / ".env", override=True)
@@ -484,212 +452,6 @@ def load_qasper_paragraphs(
         chunks_by_doc[doc["doc_id"]].extend(doc_chunks)
 
     return all_chunks, dict(chunks_by_doc)
-
-
-def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
-    dot = sum(a * b for a, b in zip(vec_a, vec_b))
-    norm_a = math.sqrt(sum(a * a for a in vec_a))
-    norm_b = math.sqrt(sum(b * b for b in vec_b))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
-class ParagraphContextBuilder:
-    def __init__(
-        self,
-        critic_model: Optional[Union[str, DeepEvalBaseLLM]],
-        embedding_model: Optional[
-            Union[str, DeepEvalBaseEmbeddingModel]
-        ],
-        context_quality_threshold: float,
-        context_similarity_threshold: float,
-        max_retries: int,
-        random_seed: int,
-    ):
-        self.critic_model, self.using_native_model = initialize_model(
-            critic_model
-        )
-        self.embedder: DeepEvalBaseEmbeddingModel = initialize_embedding_model(
-            embedding_model
-        )
-        self.context_quality_threshold = context_quality_threshold
-        self.context_similarity_threshold = context_similarity_threshold
-        self.max_retries = max_retries
-        self.rng = random.Random(random_seed)
-
-    def _generate_schema(self, prompt: str, schema: BaseModel) -> BaseModel:
-        if is_native_model(self.critic_model):
-            result, _ = self.critic_model.generate(prompt, schema=schema)
-            return result
-        try:
-            return self.critic_model.generate(prompt, schema=schema)
-        except TypeError:
-            raw = self.critic_model.generate(prompt)
-            data = trimAndLoadJson(raw, self)
-            return schema(**data)
-
-    def score_context_text(self, text: str) -> Tuple[float, Dict[str, float]]:
-        prompt = FilterTemplate.evaluate_context(text)
-        score_obj: ContextScore = self._generate_schema(prompt, ContextScore)
-        details = {
-            "clarity": score_obj.clarity,
-            "depth": score_obj.depth,
-            "structure": score_obj.structure,
-            "relevance": score_obj.relevance,
-        }
-        avg_score = sum(details.values()) / 4.0
-        return avg_score, details
-
-    def select_seed_chunks(
-        self,
-        chunks: List[ParagraphChunk],
-        max_contexts_per_document: int,
-    ) -> List[Tuple[int, float, Dict[str, float]]]:
-        if not chunks:
-            return []
-        n_contexts = min(max_contexts_per_document, len(chunks))
-        sample_size = (
-            n_contexts * self.max_retries
-            if len(chunks) >= n_contexts * self.max_retries
-            else n_contexts
-        )
-        sampled_indices = self.rng.sample(range(len(chunks)), sample_size)
-
-        scored: List[Tuple[int, float, Dict[str, float]]] = []
-        if len(chunks) < n_contexts * self.max_retries:
-            for idx in sampled_indices:
-                chunk_text = chunks[idx].to_context_text()
-                score, details = self.score_context_text(chunk_text)
-                scored.append((idx, score, details))
-            return scored
-
-        retry_count = 0
-        for idx in sampled_indices:
-            chunk_text = chunks[idx].to_context_text()
-            score, details = self.score_context_text(chunk_text)
-            if score > self.context_quality_threshold:
-                scored.append((idx, score, details))
-                retry_count = 0
-            else:
-                retry_count += 1
-                if retry_count == self.max_retries:
-                    scored.append((idx, score, details))
-                    retry_count = 0
-            if len(scored) == n_contexts:
-                break
-
-        return scored
-
-    def build_doc_contexts(
-        self,
-        chunks: List[ParagraphChunk],
-        max_contexts_per_document: int,
-        max_context_size: int,
-    ) -> List[BuiltContext]:
-        if not chunks:
-            return []
-
-        seeded = self.select_seed_chunks(chunks, max_contexts_per_document)
-        if not seeded:
-            return []
-
-        all_texts = [chunk.to_context_text() for chunk in chunks]
-        all_embeddings: Optional[List[List[float]]] = None
-        embedding_error: Optional[Exception] = None
-        try:
-            all_embeddings = self.embedder.embed_texts(all_texts)
-        except Exception as exc:
-            embedding_error = exc
-            print(
-                "Embedding lookup failed; falling back to local adjacency-based "
-                f"context construction: {exc}"
-            )
-
-        built: List[BuiltContext] = []
-        for seed_index, seed_score, _ in seeded:
-            selected_indices = [seed_index]
-            similarity_scores: List[float] = []
-            if all_embeddings is not None:
-                seed_embedding = all_embeddings[seed_index]
-                similar: List[Tuple[float, int]] = []
-                for idx, embedding in enumerate(all_embeddings):
-                    if idx == seed_index:
-                        continue
-                    similarity = cosine_similarity(seed_embedding, embedding)
-                    if similarity > self.context_similarity_threshold:
-                        similar.append((similarity, idx))
-                similar.sort(key=lambda item: item[0], reverse=True)
-
-                for similarity, idx in similar[: max(0, max_context_size - 1)]:
-                    selected_indices.append(idx)
-                    similarity_scores.append(similarity)
-            else:
-                for idx in self._select_adjacent_indices(
-                    chunks=chunks,
-                    seed_index=seed_index,
-                    max_context_size=max_context_size,
-                ):
-                    selected_indices.append(idx)
-                    similarity_scores.append(0.0)
-
-            context_chunks = [chunks[idx] for idx in selected_indices]
-            seed_chunk = chunks[seed_index]
-            built.append(
-                BuiltContext(
-                    context_id=f"{seed_chunk.uid}::ctx",
-                    doc_id=seed_chunk.doc_id,
-                    title=seed_chunk.title,
-                    seed_chunk_uid=seed_chunk.uid,
-                    seed_score=seed_score,
-                    context_chunk_uids=[chunk.uid for chunk in context_chunks],
-                    context_paths=[chunk.path for chunk in context_chunks],
-                    context_texts=[
-                        chunk.to_context_text() for chunk in context_chunks
-                    ],
-                    context_size=len(context_chunks),
-                    similarity_scores=similarity_scores,
-                )
-            )
-        return built
-
-    def _select_adjacent_indices(
-        self,
-        chunks: List[ParagraphChunk],
-        seed_index: int,
-        max_context_size: int,
-    ) -> List[int]:
-        if max_context_size <= 1:
-            return []
-
-        seed_chunk = chunks[seed_index]
-        same_section: List[Tuple[int, int]] = []
-        for idx, chunk in enumerate(chunks):
-            if idx == seed_index:
-                continue
-            if chunk.section_key() != seed_chunk.section_key():
-                continue
-            distance = abs(chunk.paragraph_index - seed_chunk.paragraph_index)
-            same_section.append((distance, idx))
-        same_section.sort(key=lambda item: (item[0], item[1]))
-
-        selected = [idx for _, idx in same_section[: max_context_size - 1]]
-        if len(selected) >= max_context_size - 1:
-            return selected
-
-        same_doc: List[Tuple[int, int]] = []
-        for idx, chunk in enumerate(chunks):
-            if idx == seed_index or idx in selected:
-                continue
-            distance = abs(chunk.paragraph_index - seed_chunk.paragraph_index)
-            same_doc.append((distance, idx))
-        same_doc.sort(key=lambda item: (item[0], item[1]))
-
-        for _, idx in same_doc:
-            selected.append(idx)
-            if len(selected) >= max_context_size - 1:
-                break
-        return selected
 
 
 def build_run_dir(base_dir: Path, run_name: Optional[str]) -> Path:
@@ -846,6 +608,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum semantic-bridge candidates per document.",
     )
     parser.add_argument(
+        "--top-k-related-docs",
+        type=int,
+        default=0,
+        help="Enable weak multi-doc mode by attaching top-k similar documents to each anchor doc.",
+    )
+    parser.add_argument(
+        "--max-cross-doc-bridge-candidates",
+        type=int,
+        default=0,
+        help="Maximum cross-doc bridge candidates per anchor document.",
+    )
+    parser.add_argument(
         "--context-judge-threshold",
         type=float,
         default=0.65,
@@ -920,16 +694,38 @@ def main() -> int:
     judged_contexts = []
     selected_contexts = []
 
+    filtered_chunks_by_doc = {
+        doc_id: qasper_context_builder.coarse_filter_paragraphs(chunks)
+        for doc_id, chunks in chunks_by_doc.items()
+    }
+    for chunks in filtered_chunks_by_doc.values():
+        filtered_paragraphs.extend(chunks)
+
+    similar_doc_groups = {
+        doc_id: [] for doc_id in sorted(filtered_chunks_by_doc.keys())
+    }
+    if args.top_k_related_docs > 0 and len(filtered_chunks_by_doc) > 1:
+        doc_profiles = qasper_context_builder.build_doc_profiles(
+            filtered_chunks_by_doc
+        )
+        similar_doc_groups = qasper_context_builder.group_similar_docs(
+            profiles=doc_profiles,
+            embedder=embedding_model,
+            top_k_related_docs=args.top_k_related_docs,
+        )
+
     context_judge = qasper_context_judge.ContextJudge(
         critic_model=critic_model,
         keep_threshold=args.context_judge_threshold,
     )
 
-    for doc_id in sorted(chunks_by_doc):
-        filtered_doc_chunks = qasper_context_builder.coarse_filter_paragraphs(
-            chunks_by_doc[doc_id]
-        )
-        filtered_paragraphs.extend(filtered_doc_chunks)
+    for doc_id in sorted(filtered_chunks_by_doc):
+        filtered_doc_chunks = filtered_chunks_by_doc[doc_id]
+        related_docs = {
+            related_doc_id: filtered_chunks_by_doc[related_doc_id]
+            for related_doc_id in similar_doc_groups.get(doc_id, [])
+            if related_doc_id in filtered_chunks_by_doc
+        }
 
         doc_candidates = qasper_context_builder.build_candidate_contexts(
             chunks=filtered_doc_chunks,
@@ -937,6 +733,8 @@ def main() -> int:
             max_local_candidates=args.max_local_candidates,
             max_section_bridge_candidates=args.max_section_bridge_candidates,
             max_semantic_bridge_candidates=args.max_semantic_bridge_candidates,
+            max_cross_doc_bridge_candidates=args.max_cross_doc_bridge_candidates,
+            related_docs=related_docs,
             semantic_similarity_threshold=args.context_similarity_threshold,
         )
         candidate_contexts.extend(doc_candidates)
@@ -999,6 +797,8 @@ def main() -> int:
         "context_quality_threshold": args.context_quality_threshold,
         "context_similarity_threshold": args.context_similarity_threshold,
         "context_judge_threshold": args.context_judge_threshold,
+        "top_k_related_docs": args.top_k_related_docs,
+        "max_cross_doc_bridge_candidates": args.max_cross_doc_bridge_candidates,
         "skip_synthesis": args.skip_synthesis,
     }
 
@@ -1017,7 +817,7 @@ def main() -> int:
     )
 
     contexts = [context.context_texts for context in selected_contexts]
-    source_files = [context.doc_id for context in selected_contexts]
+    source_files = ["+".join(context.source_doc_ids) for context in selected_contexts]
     context_scores = [context.overall_score for context in selected_contexts]
 
     goldens = synthesizer.generate_goldens_from_contexts(
@@ -1029,7 +829,7 @@ def main() -> int:
     )
 
     context_lookup = {
-        (context.doc_id, tuple(context.context_texts)): context
+        ("+".join(context.source_doc_ids), tuple(context.context_texts)): context
         for context in selected_contexts
     }
     golden_rows = []

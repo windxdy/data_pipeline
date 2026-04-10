@@ -58,11 +58,20 @@ class CandidateContext:
     doc_id: str
     candidate_id: str
     title: str
+    source_doc_ids: List[str]
+    source_titles: List[str]
     candidate_type: str
     section_paths: List[str]
     paragraph_uids: List[str]
     texts: List[str]
     metadata: Dict
+
+
+@dataclass
+class DocProfile:
+    doc_id: str
+    title: str
+    summary_text: str
 
 
 def iter_paragraph_chunks(
@@ -148,6 +157,8 @@ def build_candidate_contexts(
     max_local_candidates: int = 6,
     max_section_bridge_candidates: int = 6,
     max_semantic_bridge_candidates: int = 6,
+    max_cross_doc_bridge_candidates: int = 0,
+    related_docs: Optional[Dict[str, List[ParagraphChunk]]] = None,
     semantic_similarity_threshold: float = 0.35,
 ) -> List[CandidateContext]:
     candidates: List[CandidateContext] = []
@@ -160,15 +171,20 @@ def build_candidate_contexts(
         if key in seen_keys:
             return
         seen_keys.add(key)
+        merged_metadata = dict(metadata)
+        merged_metadata["paragraph_orders"] = [chunk.order for chunk in selected]
+        merged_metadata["paragraph_depths"] = [chunk.depth for chunk in selected]
         candidate = CandidateContext(
             doc_id=selected[0].doc_id,
             candidate_id=f"{selected[0].doc_id}_ctx_{len(seen_keys):03d}",
             title=selected[0].title,
+            source_doc_ids=sorted({chunk.doc_id for chunk in selected}),
+            source_titles=_ordered_unique([chunk.title for chunk in selected]),
             candidate_type=candidate_type,
             section_paths=[chunk.path for chunk in selected],
             paragraph_uids=[chunk.uid for chunk in selected],
             texts=[chunk.to_context_text() for chunk in selected],
-            metadata=metadata,
+            metadata=merged_metadata,
         )
         candidates.append(candidate)
 
@@ -254,6 +270,127 @@ def build_candidate_contexts(
         except Exception:
             pass
 
+    if related_docs and max_cross_doc_bridge_candidates > 0:
+        cross_doc_candidates = build_cross_doc_bridge_candidates(
+            anchor_chunks=chunks,
+            related_docs=related_docs,
+            max_cross_doc_bridge_candidates=max_cross_doc_bridge_candidates,
+        )
+        for candidate in cross_doc_candidates:
+            key = (candidate.candidate_type, tuple(candidate.paragraph_uids))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            candidates.append(candidate)
+
+    return candidates
+
+
+def build_doc_profiles(
+    chunks_by_doc: Dict[str, List[ParagraphChunk]]
+) -> Dict[str, DocProfile]:
+    profiles: Dict[str, DocProfile] = {}
+    for doc_id, chunks in chunks_by_doc.items():
+        ordered = sorted(chunks, key=lambda chunk: chunk.order)
+        title = ordered[0].title if ordered else doc_id
+        summary_parts = []
+        for chunk in ordered:
+            if len(summary_parts) >= 4:
+                break
+            if "introduction" in chunk.path.lower() or chunk.depth <= 2:
+                summary_parts.append(chunk.paragraph_text)
+        if not summary_parts:
+            summary_parts = [chunk.paragraph_text for chunk in ordered[:4]]
+        summary_text = "\n".join(summary_parts)
+        profiles[doc_id] = DocProfile(
+            doc_id=doc_id,
+            title=title,
+            summary_text=summary_text,
+        )
+    return profiles
+
+
+def group_similar_docs(
+    profiles: Dict[str, DocProfile],
+    embedder,
+    top_k_related_docs: int,
+) -> Dict[str, List[str]]:
+    if top_k_related_docs <= 0 or len(profiles) <= 1:
+        return {doc_id: [] for doc_id in profiles}
+
+    doc_ids = list(profiles.keys())
+    texts = [
+        f"Title: {profiles[doc_id].title}\nSummary:\n{profiles[doc_id].summary_text}"
+        for doc_id in doc_ids
+    ]
+    embeddings = embedder.embed_texts(texts)
+    related: Dict[str, List[str]] = {}
+    for i, doc_id in enumerate(doc_ids):
+        scored = []
+        for j, other_doc_id in enumerate(doc_ids):
+            if i == j:
+                continue
+            similarity = cosine_similarity(embeddings[i], embeddings[j])
+            scored.append((similarity, other_doc_id))
+        scored.sort(reverse=True)
+        related[doc_id] = [other for _, other in scored[:top_k_related_docs]]
+    return related
+
+
+def build_cross_doc_bridge_candidates(
+    anchor_chunks: List[ParagraphChunk],
+    related_docs: Dict[str, List[ParagraphChunk]],
+    max_cross_doc_bridge_candidates: int,
+) -> List[CandidateContext]:
+    if not anchor_chunks or not related_docs:
+        return []
+
+    anchor_doc_id = anchor_chunks[0].doc_id
+    candidates: List[CandidateContext] = []
+    seen = set()
+    anchor_sections = _group_sections_by_role(_group_by_section(anchor_chunks))
+
+    bridge_patterns = [
+        ("problem_method", "introduction", "method"),
+        ("method_limitation", "method", "conclusion"),
+        ("concept_bridge", "other", "method"),
+    ]
+
+    for related_doc_id, related_chunks in related_docs.items():
+        related_sections = _group_sections_by_role(_group_by_section(related_chunks))
+        for bridge_name, left_role, right_role in bridge_patterns:
+            left_candidates = anchor_sections.get(left_role, []) or anchor_chunks[:2]
+            right_candidates = related_sections.get(right_role, []) or related_chunks[:2]
+            for left in left_candidates[:2]:
+                for right in right_candidates[:2]:
+                    if left.doc_id == right.doc_id:
+                        continue
+                    paragraph_uids = (left.uid, right.uid)
+                    if paragraph_uids in seen:
+                        continue
+                    seen.add(paragraph_uids)
+                    candidates.append(
+                        CandidateContext(
+                            doc_id=anchor_doc_id,
+                            candidate_id=f"{anchor_doc_id}_ctx_cross_{len(candidates)+1:03d}",
+                            title=f"{left.title} + {right.title}",
+                            source_doc_ids=[left.doc_id, right.doc_id],
+                            source_titles=_ordered_unique([left.title, right.title]),
+                            candidate_type="cross_doc_bridge",
+                            section_paths=[left.path, right.path],
+                            paragraph_uids=[left.uid, right.uid],
+                            texts=[left.to_context_text(), right.to_context_text()],
+                            metadata={
+                                "bridge_pattern": bridge_name,
+                                "anchor_doc_id": anchor_doc_id,
+                                "related_doc_id": related_doc_id,
+                                "paragraph_orders": [left.order, right.order],
+                                "paragraph_depths": [left.depth, right.depth],
+                            },
+                        )
+                    )
+                    if len(candidates) >= max_cross_doc_bridge_candidates:
+                        return candidates
     return candidates
 
 
@@ -339,6 +476,26 @@ def _group_sections_by_role(
         if role == "experiment":
             grouped["result"].extend(ranked[:2])
     return grouped
+
+
+def _group_by_section(
+    chunks: List[ParagraphChunk]
+) -> Dict[str, List[ParagraphChunk]]:
+    grouped: Dict[str, List[ParagraphChunk]] = defaultdict(list)
+    for chunk in sorted(chunks, key=lambda item: item.order):
+        grouped[chunk.path].append(chunk)
+    return grouped
+
+
+def _ordered_unique(values: List[str]) -> List[str]:
+    seen = set()
+    ordered = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        ordered.append(value)
+    return ordered
 
 
 def _section_role(section_path: str) -> str:
