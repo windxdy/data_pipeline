@@ -38,6 +38,7 @@ from sentence_transformers import SentenceTransformer
 import context_builder as qasper_context_builder
 import context_judge as qasper_context_judge
 import context_selector as qasper_context_selector
+import doc_pair_judge as qasper_doc_pair_judge
 
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*\}|\[.*\])\s*```", re.DOTALL)
 
@@ -620,6 +621,18 @@ def parse_args() -> argparse.Namespace:
         help="Maximum cross-doc bridge candidates per anchor document.",
     )
     parser.add_argument(
+        "--doc-pair-judge-threshold",
+        type=float,
+        default=0.68,
+        help="Minimum overall score for keeping a related document pair for cross-doc candidate generation.",
+    )
+    parser.add_argument(
+        "--max-kept-related-docs",
+        type=int,
+        default=2,
+        help="Maximum judged related documents to keep per anchor document.",
+    )
+    parser.add_argument(
         "--context-judge-threshold",
         type=float,
         default=0.65,
@@ -693,6 +706,11 @@ def main() -> int:
     candidate_contexts = []
     judged_contexts = []
     selected_contexts = []
+    doc_profiles = {}
+    judged_doc_pairs = []
+    filtered_related_docs_map = {
+        doc_id: [] for doc_id in sorted(chunks_by_doc.keys())
+    }
 
     filtered_chunks_by_doc = {
         doc_id: qasper_context_builder.coarse_filter_paragraphs(chunks)
@@ -713,6 +731,31 @@ def main() -> int:
             embedder=embedding_model,
             top_k_related_docs=args.top_k_related_docs,
         )
+        doc_pair_judge = qasper_doc_pair_judge.DocPairJudge(
+            critic_model=critic_model,
+            keep_threshold=args.doc_pair_judge_threshold,
+        )
+        for doc_id in sorted(filtered_chunks_by_doc):
+            anchor_profile = doc_profiles[doc_id]
+            related_doc_ids = similar_doc_groups.get(doc_id, [])
+            kept_pairs = []
+            for candidate_doc_id in related_doc_ids:
+                judged = doc_pair_judge.judge_pair(
+                    anchor_profile,
+                    doc_profiles[candidate_doc_id],
+                )
+                judged_doc_pairs.append(judged)
+                if judged.should_keep:
+                    kept_pairs.append(judged)
+            kept_pairs.sort(key=lambda pair: pair.overall_score, reverse=True)
+            filtered_related_docs_map[doc_id] = [
+                pair.candidate_doc_id
+                for pair in kept_pairs[: max(0, args.max_kept_related_docs)]
+            ]
+    elif filtered_chunks_by_doc:
+        doc_profiles = qasper_context_builder.build_doc_profiles(
+            filtered_chunks_by_doc
+        )
 
     context_judge = qasper_context_judge.ContextJudge(
         critic_model=critic_model,
@@ -723,7 +766,7 @@ def main() -> int:
         filtered_doc_chunks = filtered_chunks_by_doc[doc_id]
         related_docs = {
             related_doc_id: filtered_chunks_by_doc[related_doc_id]
-            for related_doc_id in similar_doc_groups.get(doc_id, [])
+            for related_doc_id in filtered_related_docs_map.get(doc_id, [])
             if related_doc_id in filtered_chunks_by_doc
         }
 
@@ -758,6 +801,14 @@ def main() -> int:
         (asdict(chunk) for chunk in filtered_paragraphs),
     )
     write_jsonl(
+        run_dir / "doc_profiles.jsonl",
+        (asdict(profile) for profile in doc_profiles.values()),
+    )
+    write_jsonl(
+        run_dir / "judged_doc_pairs.jsonl",
+        (asdict(pair) for pair in judged_doc_pairs),
+    )
+    write_jsonl(
         run_dir / "candidate_contexts.jsonl",
         (asdict(candidate) for candidate in candidate_contexts),
     )
@@ -781,6 +832,11 @@ def main() -> int:
         "processed_docs": len(chunks_by_doc),
         "paragraph_count": len(paragraphs),
         "filtered_paragraph_count": len(filtered_paragraphs),
+        "doc_profile_count": len(doc_profiles),
+        "judged_doc_pair_count": len(judged_doc_pairs),
+        "kept_doc_pair_count": sum(
+            1 for pair in judged_doc_pairs if pair.should_keep
+        ),
         "candidate_context_count": len(candidate_contexts),
         "judged_context_count": len(judged_contexts),
         "context_count": len(selected_contexts),
@@ -796,6 +852,8 @@ def main() -> int:
         "max_context_size": args.max_context_size,
         "context_quality_threshold": args.context_quality_threshold,
         "context_similarity_threshold": args.context_similarity_threshold,
+        "doc_pair_judge_threshold": args.doc_pair_judge_threshold,
+        "max_kept_related_docs": args.max_kept_related_docs,
         "context_judge_threshold": args.context_judge_threshold,
         "top_k_related_docs": args.top_k_related_docs,
         "max_cross_doc_bridge_candidates": args.max_cross_doc_bridge_candidates,

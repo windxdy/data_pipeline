@@ -72,6 +72,8 @@ class DocProfile:
     doc_id: str
     title: str
     summary_text: str
+    keywords: List[str]
+    section_titles: List[str]
 
 
 def iter_paragraph_chunks(
@@ -302,10 +304,18 @@ def build_doc_profiles(
         if not summary_parts:
             summary_parts = [chunk.paragraph_text for chunk in ordered[:4]]
         summary_text = "\n".join(summary_parts)
+        section_titles = _ordered_unique(
+            [chunk.path for chunk in ordered if chunk.path]
+        )
+        keywords = _extract_profile_keywords(
+            " ".join([title, summary_text] + section_titles)
+        )
         profiles[doc_id] = DocProfile(
             doc_id=doc_id,
             title=title,
             summary_text=summary_text,
+            keywords=keywords,
+            section_titles=section_titles,
         )
     return profiles
 
@@ -496,6 +506,62 @@ def _ordered_unique(values: List[str]) -> List[str]:
         seen.add(value)
         ordered.append(value)
     return ordered
+
+
+def _extract_profile_keywords(text: str, limit: int = 8) -> List[str]:
+    stopwords = {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "our",
+        "that",
+        "the",
+        "their",
+        "this",
+        "to",
+        "using",
+        "we",
+        "with",
+        "paper",
+        "study",
+        "results",
+        "result",
+        "method",
+        "methods",
+        "model",
+        "models",
+        "approach",
+        "approaches",
+        "introduction",
+        "conclusion",
+        "experiment",
+        "experiments",
+        "analysis",
+        "data",
+    }
+    counts: Dict[str, int] = defaultdict(int)
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", text.lower()):
+        if token.startswith("bibref"):
+            continue
+        if token in stopwords:
+            continue
+        counts[token] += 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [token for token, _ in ranked[:limit]]
 
 
 def _section_role(section_path: str) -> str:
