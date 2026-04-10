@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+import httpx
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from urllib.parse import urlparse
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -41,6 +43,11 @@ from deepeval.synthesizer import Synthesizer
 from deepeval.synthesizer.config import EvolutionConfig, FiltrationConfig
 from deepeval.synthesizer.templates.template import FilterTemplate
 from openai import AsyncOpenAI, OpenAI
+from sentence_transformers import SentenceTransformer
+
+import context_builder as qasper_context_builder
+import context_judge as qasper_context_judge
+import context_selector as qasper_context_selector
 
 
 class ContextScore(BaseModel):
@@ -53,17 +60,74 @@ class ContextScore(BaseModel):
 JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*\}|\[.*\])\s*```", re.DOTALL)
 
 
+def get_env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def get_env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        return default
+
+
+DEFAULT_REQUEST_RETRIES = max(1, get_env_int("QASPER_SYNTH_RETRIES", 6))
+DEFAULT_TIMEOUT = max(
+    5.0, get_env_float("QASPER_SYNTH_TIMEOUT_SECONDS", 120.0)
+)
+DEFAULT_CONNECT_TIMEOUT = max(
+    1.0, get_env_float("QASPER_SYNTH_CONNECT_TIMEOUT_SECONDS", 20.0)
+)
+DEFAULT_RETRY_BASE = max(
+    0.0, get_env_float("QASPER_SYNTH_RETRY_BASE_SECONDS", 3.0)
+)
+DEFAULT_RETRY_MAX = max(
+    DEFAULT_RETRY_BASE,
+    get_env_float("QASPER_SYNTH_RETRY_MAX_SECONDS", 30.0),
+)
+DEFAULT_RETRY_JITTER = max(
+    0.0, get_env_float("QASPER_SYNTH_RETRY_JITTER_SECONDS", 1.0)
+)
+DEFAULT_MIN_REQUEST_INTERVAL = max(
+    0.0,
+    get_env_float("QASPER_SYNTH_MIN_REQUEST_INTERVAL_SECONDS", 0.0),
+)
+
+
 def normalize_base_url(base_url: Optional[str]) -> Optional[str]:
     if not base_url:
         return None
     base_url = base_url.strip().rstrip("/")
     if not base_url:
         return None
-    if base_url.endswith("/v1"):
-        return base_url
-    if "/" not in base_url.replace("https://", "").replace("http://", "", 1):
+    parsed = urlparse(base_url)
+    path = parsed.path.rstrip("/")
+    if not path:
         return base_url + "/v1"
     return base_url
+
+
+def create_sync_http_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=DEFAULT_CONNECT_TIMEOUT),
+        trust_env=False,
+    )
+
+
+def create_async_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=DEFAULT_CONNECT_TIMEOUT),
+        trust_env=False,
+    )
 
 
 def _extract_json_candidate(text: str) -> str:
@@ -103,8 +167,11 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
         base_url: Optional[str] = None,
         temperature: float = 0.0,
         max_tokens: int = 4096,
-        max_retries: int = 4,
-        retry_sleep_seconds: float = 3.0,
+        max_retries: int = DEFAULT_REQUEST_RETRIES,
+        retry_base_seconds: float = DEFAULT_RETRY_BASE,
+        retry_max_seconds: float = DEFAULT_RETRY_MAX,
+        retry_jitter_seconds: float = DEFAULT_RETRY_JITTER,
+        min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL,
     ):
         self._model_name = model
         self._api_key = api_key
@@ -112,9 +179,13 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._max_retries = max_retries
-        self._retry_sleep_seconds = retry_sleep_seconds
+        self._retry_base_seconds = retry_base_seconds
+        self._retry_max_seconds = retry_max_seconds
+        self._retry_jitter_seconds = retry_jitter_seconds
+        self._min_request_interval_seconds = min_request_interval_seconds
         self._sync_client = None
         self._async_client = None
+        self._last_request_at = 0.0
         super().__init__(model=model)
 
     def load_model(self):
@@ -134,6 +205,8 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
             self._sync_client = OpenAI(
                 api_key=self._api_key,
                 base_url=self._base_url,
+                max_retries=0,
+                http_client=create_sync_http_client(),
             )
         return self._sync_client
 
@@ -142,8 +215,35 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
             self._async_client = AsyncOpenAI(
                 api_key=self._api_key,
                 base_url=self._base_url,
+                max_retries=0,
+                http_client=create_async_http_client(),
             )
         return self._async_client
+
+    def _sleep_before_request(self):
+        if self._min_request_interval_seconds <= 0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_request_at
+        if elapsed < self._min_request_interval_seconds:
+            time.sleep(self._min_request_interval_seconds - elapsed)
+
+    async def _async_sleep_before_request(self):
+        if self._min_request_interval_seconds <= 0:
+            return
+        now = time.monotonic()
+        elapsed = now - self._last_request_at
+        if elapsed < self._min_request_interval_seconds:
+            await asyncio.sleep(self._min_request_interval_seconds - elapsed)
+
+    def _next_retry_sleep_seconds(self, attempt: int) -> float:
+        sleep_seconds = min(
+            self._retry_base_seconds * (2 ** (attempt - 1)),
+            self._retry_max_seconds,
+        )
+        if self._retry_jitter_seconds > 0:
+            sleep_seconds += random.uniform(0, self._retry_jitter_seconds)
+        return sleep_seconds
 
     @staticmethod
     def _schema_instruction(schema) -> str:
@@ -166,12 +266,14 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
         last_error = None
         for attempt in range(1, self._max_retries + 1):
             try:
+                self._sleep_before_request()
                 response = self._get_sync_client().chat.completions.create(
                     model=self._model_name,
                     messages=messages,
                     temperature=self._temperature,
                     max_tokens=self._max_tokens,
                 )
+                self._last_request_at = time.monotonic()
                 content = response.choices[0].message.content or ""
                 if schema is not None:
                     try:
@@ -184,9 +286,12 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
                 return content
             except Exception as exc:
                 last_error = exc
+                self._last_request_at = time.monotonic()
                 if attempt == self._max_retries:
                     raise
-                time.sleep(self._retry_sleep_seconds * attempt)
+                sleep_seconds = self._next_retry_sleep_seconds(attempt)
+                if sleep_seconds > 0:
+                    time.sleep(sleep_seconds)
         raise last_error
 
     async def a_generate(self, prompt: str, schema=None):
@@ -202,12 +307,14 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
         last_error = None
         for attempt in range(1, self._max_retries + 1):
             try:
+                await self._async_sleep_before_request()
                 response = await self._get_async_client().chat.completions.create(
                     model=self._model_name,
                     messages=messages,
                     temperature=self._temperature,
                     max_tokens=self._max_tokens,
                 )
+                self._last_request_at = time.monotonic()
                 content = response.choices[0].message.content or ""
                 if schema is not None:
                     try:
@@ -220,10 +327,44 @@ class OpenAICompatibleJudge(DeepEvalBaseLLM):
                 return content
             except Exception as exc:
                 last_error = exc
+                self._last_request_at = time.monotonic()
                 if attempt == self._max_retries:
                     raise
-                await asyncio.sleep(self._retry_sleep_seconds * attempt)
+                sleep_seconds = self._next_retry_sleep_seconds(attempt)
+                if sleep_seconds > 0:
+                    await asyncio.sleep(sleep_seconds)
         raise last_error
+
+
+class LocalSentenceTransformerEmbeddingModel(DeepEvalBaseEmbeddingModel):
+    def __init__(self, model_path: Union[str, Path]):
+        self._model_path = str(model_path)
+        self._model = None
+        super().__init__(self._model_path)
+
+    def load_model(self):
+        if self._model is None:
+            self._model = SentenceTransformer(self._model_path)
+        return self._model
+
+    def get_model_name(self):
+        return self._model_path
+
+    def embed_text(self, text: str) -> List[float]:
+        model = self.load_model()
+        vector = model.encode([text], normalize_embeddings=True)[0]
+        return vector.tolist()
+
+    def embed_texts(self, texts: List[str]) -> List[List[float]]:
+        model = self.load_model()
+        vectors = model.encode(texts, normalize_embeddings=True)
+        return vectors.tolist()
+
+    async def a_embed_text(self, text: str) -> List[float]:
+        return self.embed_text(text)
+
+    async def a_embed_texts(self, texts: List[str]) -> List[List[float]]:
+        return self.embed_texts(texts)
 
 
 @dataclass
@@ -244,6 +385,9 @@ class ParagraphChunk:
             f"Paragraph Index: {self.paragraph_index}\n"
             f"Paragraph: {self.paragraph_text}"
         )
+
+    def section_key(self) -> Tuple[str, str]:
+        return (self.doc_id, self.path)
 
 
 @dataclass
@@ -451,25 +595,43 @@ class ParagraphContextBuilder:
             return []
 
         all_texts = [chunk.to_context_text() for chunk in chunks]
-        all_embeddings = self.embedder.embed_texts(all_texts)
+        all_embeddings: Optional[List[List[float]]] = None
+        embedding_error: Optional[Exception] = None
+        try:
+            all_embeddings = self.embedder.embed_texts(all_texts)
+        except Exception as exc:
+            embedding_error = exc
+            print(
+                "Embedding lookup failed; falling back to local adjacency-based "
+                f"context construction: {exc}"
+            )
 
         built: List[BuiltContext] = []
         for seed_index, seed_score, _ in seeded:
-            seed_embedding = all_embeddings[seed_index]
-            similar: List[Tuple[float, int]] = []
-            for idx, embedding in enumerate(all_embeddings):
-                if idx == seed_index:
-                    continue
-                similarity = cosine_similarity(seed_embedding, embedding)
-                if similarity > self.context_similarity_threshold:
-                    similar.append((similarity, idx))
-            similar.sort(key=lambda item: item[0], reverse=True)
-
             selected_indices = [seed_index]
             similarity_scores: List[float] = []
-            for similarity, idx in similar[: max(0, max_context_size - 1)]:
-                selected_indices.append(idx)
-                similarity_scores.append(similarity)
+            if all_embeddings is not None:
+                seed_embedding = all_embeddings[seed_index]
+                similar: List[Tuple[float, int]] = []
+                for idx, embedding in enumerate(all_embeddings):
+                    if idx == seed_index:
+                        continue
+                    similarity = cosine_similarity(seed_embedding, embedding)
+                    if similarity > self.context_similarity_threshold:
+                        similar.append((similarity, idx))
+                similar.sort(key=lambda item: item[0], reverse=True)
+
+                for similarity, idx in similar[: max(0, max_context_size - 1)]:
+                    selected_indices.append(idx)
+                    similarity_scores.append(similarity)
+            else:
+                for idx in self._select_adjacent_indices(
+                    chunks=chunks,
+                    seed_index=seed_index,
+                    max_context_size=max_context_size,
+                ):
+                    selected_indices.append(idx)
+                    similarity_scores.append(0.0)
 
             context_chunks = [chunks[idx] for idx in selected_indices]
             seed_chunk = chunks[seed_index]
@@ -490,6 +652,44 @@ class ParagraphContextBuilder:
                 )
             )
         return built
+
+    def _select_adjacent_indices(
+        self,
+        chunks: List[ParagraphChunk],
+        seed_index: int,
+        max_context_size: int,
+    ) -> List[int]:
+        if max_context_size <= 1:
+            return []
+
+        seed_chunk = chunks[seed_index]
+        same_section: List[Tuple[int, int]] = []
+        for idx, chunk in enumerate(chunks):
+            if idx == seed_index:
+                continue
+            if chunk.section_key() != seed_chunk.section_key():
+                continue
+            distance = abs(chunk.paragraph_index - seed_chunk.paragraph_index)
+            same_section.append((distance, idx))
+        same_section.sort(key=lambda item: (item[0], item[1]))
+
+        selected = [idx for _, idx in same_section[: max_context_size - 1]]
+        if len(selected) >= max_context_size - 1:
+            return selected
+
+        same_doc: List[Tuple[int, int]] = []
+        for idx, chunk in enumerate(chunks):
+            if idx == seed_index or idx in selected:
+                continue
+            distance = abs(chunk.paragraph_index - seed_chunk.paragraph_index)
+            same_doc.append((distance, idx))
+        same_doc.sort(key=lambda item: (item[0], item[1]))
+
+        for _, idx in same_doc:
+            selected.append(idx)
+            if len(selected) >= max_context_size - 1:
+                break
+        return selected
 
 
 def build_run_dir(base_dir: Path, run_name: Optional[str]) -> Path:
@@ -559,8 +759,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--context-similarity-threshold",
         type=float,
-        default=0.0,
-        help="Cosine similarity threshold for adding related paragraphs.",
+        default=0.35,
+        help="Cosine similarity threshold for semantic bridge candidate generation.",
     )
     parser.add_argument(
         "--max-retries",
@@ -594,6 +794,12 @@ def parse_args() -> argparse.Namespace:
         help="Embedding model for paragraph similarity retrieval.",
     )
     parser.add_argument(
+        "--local-embedding-model-path",
+        type=Path,
+        default=None,
+        help="Optional local SentenceTransformer model directory to use instead of remote embeddings.",
+    )
+    parser.add_argument(
         "--max-goldens-per-context",
         type=int,
         default=1,
@@ -620,6 +826,36 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=42,
         help="Random seed for candidate sampling.",
+    )
+    parser.add_argument(
+        "--max-local-candidates",
+        type=int,
+        default=6,
+        help="Maximum local-chain candidates per document.",
+    )
+    parser.add_argument(
+        "--max-section-bridge-candidates",
+        type=int,
+        default=6,
+        help="Maximum section-bridge candidates per document.",
+    )
+    parser.add_argument(
+        "--max-semantic-bridge-candidates",
+        type=int,
+        default=6,
+        help="Maximum semantic-bridge candidates per document.",
+    )
+    parser.add_argument(
+        "--context-judge-threshold",
+        type=float,
+        default=0.65,
+        help="Minimum judged overall score for retaining a candidate context.",
+    )
+    parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=1,
+        help="Maximum concurrent synthesis tasks. Use 1 for unstable endpoints.",
     )
     return parser.parse_args()
 
@@ -654,13 +890,20 @@ def main() -> int:
         if args.critic_model and args.critic_model != args.judge_model
         else judge_model
     )
-    embedding_model: DeepEvalBaseEmbeddingModel = OpenAIEmbeddingModel(
-        model=args.embedding_model,
-        api_key=api_key,
-        base_url=base_url,
-    )
+    if args.local_embedding_model_path is not None:
+        embedding_model = LocalSentenceTransformerEmbeddingModel(
+            args.local_embedding_model_path
+        )
+    else:
+        embedding_model = OpenAIEmbeddingModel(
+            model=args.embedding_model,
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            http_client=create_sync_http_client(),
+        )
 
-    paragraphs, chunks_by_doc = load_qasper_paragraphs(
+    paragraphs, chunks_by_doc = qasper_context_builder.load_qasper_paragraphs(
         nested_jsonl_path=args.nested_jsonl,
         split=args.split,
         min_paragraph_chars=args.min_paragraph_chars,
@@ -672,32 +915,65 @@ def main() -> int:
 
     paragraph_rows = [asdict(chunk) for chunk in paragraphs]
     write_jsonl(run_dir / "paragraph_chunks.jsonl", paragraph_rows)
+    filtered_paragraphs = []
+    candidate_contexts = []
+    judged_contexts = []
+    selected_contexts = []
 
-    builder = ParagraphContextBuilder(
+    context_judge = qasper_context_judge.ContextJudge(
         critic_model=critic_model,
-        embedding_model=embedding_model,
-        context_quality_threshold=args.context_quality_threshold,
-        context_similarity_threshold=args.context_similarity_threshold,
-        max_retries=args.max_retries,
-        random_seed=args.random_seed,
+        keep_threshold=args.context_judge_threshold,
     )
 
-    built_contexts: List[BuiltContext] = []
     for doc_id in sorted(chunks_by_doc):
-        built_contexts.extend(
-            builder.build_doc_contexts(
-                chunks=chunks_by_doc[doc_id],
-                max_contexts_per_document=args.max_contexts_per_document,
-                max_context_size=args.max_context_size,
-            )
+        filtered_doc_chunks = qasper_context_builder.coarse_filter_paragraphs(
+            chunks_by_doc[doc_id]
         )
+        filtered_paragraphs.extend(filtered_doc_chunks)
 
-    if not built_contexts:
+        doc_candidates = qasper_context_builder.build_candidate_contexts(
+            chunks=filtered_doc_chunks,
+            embedder=embedding_model,
+            max_local_candidates=args.max_local_candidates,
+            max_section_bridge_candidates=args.max_section_bridge_candidates,
+            max_semantic_bridge_candidates=args.max_semantic_bridge_candidates,
+            semantic_similarity_threshold=args.context_similarity_threshold,
+        )
+        candidate_contexts.extend(doc_candidates)
+
+        doc_judged = [
+            context_judge.judge_context(candidate) for candidate in doc_candidates
+        ]
+        judged_contexts.extend(doc_judged)
+
+        doc_selected = qasper_context_selector.select_contexts(
+            doc_judged,
+            max_contexts_per_document=args.max_contexts_per_document,
+        )
+        selected_contexts.extend(doc_selected)
+
+    if not selected_contexts:
         raise SystemExit("No contexts were built.")
 
     write_jsonl(
+        run_dir / "filtered_paragraphs.jsonl",
+        (asdict(chunk) for chunk in filtered_paragraphs),
+    )
+    write_jsonl(
+        run_dir / "candidate_contexts.jsonl",
+        (asdict(candidate) for candidate in candidate_contexts),
+    )
+    write_jsonl(
+        run_dir / "judged_contexts.jsonl",
+        (asdict(judged) for judged in judged_contexts),
+    )
+    write_jsonl(
+        run_dir / "selected_contexts.jsonl",
+        (asdict(selected) for selected in selected_contexts),
+    )
+    write_jsonl(
         run_dir / "contexts.jsonl",
-        (asdict(context) for context in built_contexts),
+        (asdict(context) for context in selected_contexts),
     )
 
     summary = {
@@ -706,15 +982,23 @@ def main() -> int:
         "doc_ids": args.doc_id,
         "processed_docs": len(chunks_by_doc),
         "paragraph_count": len(paragraphs),
-        "context_count": len(built_contexts),
+        "filtered_paragraph_count": len(filtered_paragraphs),
+        "candidate_context_count": len(candidate_contexts),
+        "judged_context_count": len(judged_contexts),
+        "context_count": len(selected_contexts),
         "judge_model": args.judge_model,
         "critic_model": args.critic_model or args.judge_model,
-        "embedding_model": args.embedding_model,
+        "embedding_model": (
+            str(args.local_embedding_model_path)
+            if args.local_embedding_model_path is not None
+            else args.embedding_model
+        ),
         "base_url": base_url,
         "max_contexts_per_document": args.max_contexts_per_document,
         "max_context_size": args.max_context_size,
         "context_quality_threshold": args.context_quality_threshold,
         "context_similarity_threshold": args.context_similarity_threshold,
+        "context_judge_threshold": args.context_judge_threshold,
         "skip_synthesis": args.skip_synthesis,
     }
 
@@ -726,14 +1010,15 @@ def main() -> int:
     synthesizer = Synthesizer(
         model=judge_model,
         async_mode=True,
+        max_concurrent=max(1, args.max_concurrent),
         cost_tracking=True,
         filtration_config=FiltrationConfig(critic_model=critic_model),
         evolution_config=EvolutionConfig(num_evolutions=args.num_evolutions),
     )
 
-    contexts = [context.context_texts for context in built_contexts]
-    source_files = [context.doc_id for context in built_contexts]
-    context_scores = [context.seed_score for context in built_contexts]
+    contexts = [context.context_texts for context in selected_contexts]
+    source_files = [context.doc_id for context in selected_contexts]
+    context_scores = [context.overall_score for context in selected_contexts]
 
     goldens = synthesizer.generate_goldens_from_contexts(
         contexts=contexts,
@@ -745,7 +1030,7 @@ def main() -> int:
 
     context_lookup = {
         (context.doc_id, tuple(context.context_texts)): context
-        for context in built_contexts
+        for context in selected_contexts
     }
     golden_rows = []
     for golden in goldens:

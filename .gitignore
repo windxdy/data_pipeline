@@ -13,7 +13,9 @@ analysis/output/
 analysis_outputs/
 qasper/
 predictions/
+models/
 *.log
+sufficient_context/*.timesniper*.jsonl
 
 # Keep lightweight experiment code and samples, but ignore generated runs and vendored deps.
 experiments/**/__pycache__/
