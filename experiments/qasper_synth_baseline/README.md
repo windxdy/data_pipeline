@@ -1,69 +1,184 @@
-# Qasper Paragraph Synth Baseline
+# Qasper Synth Baseline
 
-这个目录提供一版面向 Qasper 的基础 pipeline：
+这个目录维护一条面向 QASPER 的 paragraph-level synthetic QA pipeline。目标不是走 `deepeval` 默认的 token chunking，而是基于已经处理好的 QASPER section tree + paragraph 结构，先构造更好的 context，再交给 `DeepEval.generate_goldens_from_contexts()`。
 
-- 不改 `deepeval` 源码
-- 不使用 `generate_goldens_from_docs()` 的默认 token chunking
-- 直接把 Qasper `nested.jsonl` 里的 paragraph 当成 chunk 单元
-- 当前主流程已经切到结构化 context pipeline：
-  - paragraph 解析
-  - 规则粗筛
-  - candidate context 提名
-  - LLM context judge
-  - context selector
-  - 最后调用 `generate_goldens_from_contexts()`
+当前主线已经支持：
+
+- 单文档结构化 context 构造
+- 弱多文档候选文档筛选
+- doc-pair judge
+- context judge
+- strict / exploratory 双阈值的文档对保留
+- 本地 SentenceTransformer embedding
+
+## 总体流程
+
+主 synthesis 流程：
+
+`paragraphs -> coarse filter -> doc profiles -> pair pool -> doc-pair judge -> paragraph-level candidates -> context judge -> selector -> DeepEval`
+
+其中：
+
+- `DeepEval` 仍然负责 query / expected output / evolutions
+- 本项目重点优化的是 `paragraphs -> high-quality contexts`
 
 ## 模块
 
 - `context_builder.py`
-  - 负责 paragraph 解析、规则粗筛、single-doc / weak multi-doc candidate context 生成
+  - 解析 QASPER nested docs
+  - 规则粗筛 paragraph
+  - 构造 `local_chain / section_bridge / semantic_bridge / cross_doc_bridge`
+  - 构造 `DocProfile`
+  - 支持 `global_topk / cluster_topk / seed_recall`
+- `doc_pair_judge.py`
+  - 对候选文档对做 LLM judge
+  - 输出 `same_task_score / concept_overlap_score / method_family_overlap_score / bridgeability_score / redundancy_risk`
+  - 同时输出：
+    - `should_keep_strict`
+    - `should_keep_exploratory`
 - `context_judge.py`
-  - 负责对 candidate contexts 做 LLM 打分
+  - 对 paragraph-level candidate context 做 LLM judge
 - `context_selector.py`
-  - 负责每篇文档的最终 context 选择与去重
+  - 每篇文档选最终 contexts
+  - 保留跨 section 硬约束
+- `run_qasper_doc_pair_judge.py`
+  - 只跑到 doc-pair judge
+  - 用来诊断“哪些文档对值得桥接”
 - `run_qasper_paragraph_synth.py`
-  - 负责串联整条 pipeline，并把 selected contexts 交给 DeepEval
-  - 支持 `top-k` 相似论文分组和 `cross_doc_bridge`
+  - 串联整条主 pipeline
+  - 支持 strict / exploratory doc-pair keep mode
 
-## 运行方式
+## 环境
 
-建议优先复用仓库根目录的 `.venv`，并把 `deepeval` vendor 目录挂到 `PYTHONPATH`：
+建议使用仓库根目录 `.venv`：
+
+```bash
+source .venv/bin/activate
+```
+
+脚本会读取仓库根目录 `.env`，至少需要：
+
+- `OPENAI_API_KEY`
+- `OPENAI_BASE_URL`
+- `OPENAI_EVAL_MODEL`
+
+当前验证通过的组合：
+
+- `OPENAI_BASE_URL=https://timesniper.club`
+- `OPENAI_EVAL_MODEL=claude-haiku-4-5`
+- 本地 embedding：`models/BAAI_bge-small-en-v1.5`
+
+推荐都显式指定本地 embedding：
+
+```bash
+--local-embedding-model-path models/BAAI_bge-small-en-v1.5
+```
+
+## Pair Pool Modes
+
+doc-pair judge 之前，主流程可以用三种方式先构造候选文档池：
+
+- `global_topk`
+  - 对当前处理文档池直接做 profile embedding top-k
+- `cluster_topk`
+  - 先按 profile embedding 做 topic cluster，再在 cluster 内取 top-k
+  - 当前多文档推荐优先用这个
+- `seed_recall`
+  - 以一个 seed 文档为中心，从文档池中召回 top-k 近邻
+  - 适合做 anchor-centric 诊断实验
+
+对应参数：
+
+- `--pair-pool-mode {global_topk,cluster_topk,seed_recall}`
+- `--top-k-related-docs`
+- `--cluster-similarity-threshold`
+- `--seed-doc-id`
+- `--seed-top-k-candidates`
+
+## Doc-Pair Judge
+
+这层的目标不是学术上完美判断论文关系，而是回答一个工程问题：
+
+“这两篇文档放在一起，能不能自然地产生一条需要两边信息的问题？”
+
+judge 输出字段包括：
+
+- `same_task_score`
+- `concept_overlap_score`
+- `method_family_overlap_score`
+- `bridgeability_score`
+- `redundancy_risk`
+- `overall_score`
+- `shared_concepts`
+- `bridge_type`
+- `reason`
+- `should_keep_strict`
+- `should_keep_exploratory`
+
+阈值：
+
+- strict：`--doc-pair-judge-threshold`，默认 `0.68`
+- exploratory：`--doc-pair-exploratory-threshold`，默认 `0.40`
+
+## 主 Synthesis 如何消费 Strict / Exploratory
+
+主脚本现在已经支持：
+
+```bash
+--doc-pair-keep-mode strict
+--doc-pair-keep-mode exploratory
+```
+
+行为：
+
+- `strict`
+  - cross-doc candidate generation 只消费 `should_keep_strict=true` 的文档对
+  - 这是默认模式
+- `exploratory`
+  - cross-doc candidate generation 消费 `should_keep_exploratory=true` 的文档对
+  - 适合探索“边缘可试”的 multi-doc pair
+
+无论你选哪种模式，运行目录都会同时落盘：
+
+- `filtered_related_docs.json`
+  - 当前主脚本实际消费的文档对
+- `filtered_related_docs_strict.json`
+- `filtered_related_docs_exploratory.json`
+
+## 推荐用法
+
+### 1. 只跑 Doc-Pair Judge
+
+推荐先做这个，先判断文档对值不值得桥：
 
 ```bash
 source .venv/bin/activate
 PYTHONPATH=experiments/deepeval_oe_test/vendor \
-python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
+python experiments/qasper_synth_baseline/run_qasper_doc_pair_judge.py \
   --split dev \
-  --max-docs 5 \
+  --max-docs 10 \
+  --pair-pool-mode cluster_topk \
+  --top-k-related-docs 5 \
+  --cluster-similarity-threshold 0.42 \
+  --max-kept-related-docs 2 \
+  --doc-pair-judge-threshold 0.68 \
+  --doc-pair-exploratory-threshold 0.40 \
   --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
-  --max-contexts-per-document 2 \
-  --max-local-candidates 6 \
-  --max-section-bridge-candidates 6 \
-  --max-semantic-bridge-candidates 6 \
-  --context-judge-threshold 0.65 \
-  --max-context-size 3 \
-  --max-goldens-per-context 1 \
-  --max-concurrent 1 \
-  --include-expected-output
+  --judge-model claude-haiku-4-5 \
+  --base-url https://timesniper.club \
+  --api-key "$OPENAI_API_KEY" \
+  --run-name dev_doc_pair_only_v3_cluster
 ```
 
-如果你想先只看 paragraph 和 context 构造，不调用 synthesizer：
+输出重点看：
 
-```bash
-source .venv/bin/activate
-PYTHONPATH=experiments/deepeval_oe_test/vendor \
-python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
-  --split dev \
-  --max-docs 5 \
-  --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
-  --max-local-candidates 6 \
-  --max-section-bridge-candidates 6 \
-  --max-semantic-bridge-candidates 6 \
-  --context-judge-threshold 0.65 \
-  --skip-synthesis
-```
+- `doc_profiles.jsonl`
+- `judged_doc_pairs.jsonl`
+- `filtered_related_docs.json`
+- `filtered_related_docs_exploratory.json`
+- `summary.json`
 
-如果你想只跑单篇论文，直接指定 `--doc-id`：
+### 2. 单文档完整生成
 
 ```bash
 source .venv/bin/activate
@@ -72,41 +187,84 @@ python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
   --split dev \
   --doc-id 1503.00841 \
   --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
-  --max-contexts-per-document 2 \
+  --judge-model claude-haiku-4-5 \
+  --base-url https://timesniper.club \
+  --api-key "$OPENAI_API_KEY" \
+  --max-contexts-per-document 4 \
+  --max-context-size 3 \
   --max-local-candidates 6 \
   --max-section-bridge-candidates 6 \
   --max-semantic-bridge-candidates 6 \
   --context-judge-threshold 0.65 \
-  --max-context-size 3 \
+  --max-goldens-per-context 1 \
   --max-concurrent 1 \
   --include-expected-output
 ```
 
-## 关键参数
+### 3. 弱多文档生成，strict 模式
 
-- `--max-local-candidates`
-  - 每篇文档最多保留多少个 `local_chain` 候选
-- `--max-section-bridge-candidates`
-  - 每篇文档最多保留多少个 `section_bridge` 候选
-- `--max-semantic-bridge-candidates`
-  - 每篇文档最多保留多少个 `semantic_bridge` 候选
-- `--context-judge-threshold`
-  - LLM context judge 的保留阈值
-- `--top-k-related-docs`
-  - 开启弱多文档模式；为每篇 anchor doc 找 top-k 相似论文
-- `--max-cross-doc-bridge-candidates`
-  - 每篇 anchor doc 最多生成多少个 `cross_doc_bridge`
+```bash
+source .venv/bin/activate
+PYTHONPATH=experiments/deepeval_oe_test/vendor \
+python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
+  --split dev \
+  --max-docs 10 \
+  --pair-pool-mode cluster_topk \
+  --top-k-related-docs 5 \
+  --cluster-similarity-threshold 0.42 \
+  --doc-pair-keep-mode strict \
+  --max-kept-related-docs 2 \
+  --doc-pair-judge-threshold 0.68 \
+  --doc-pair-exploratory-threshold 0.40 \
+  --max-cross-doc-bridge-candidates 2 \
+  --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
+  --max-contexts-per-document 4 \
+  --max-local-candidates 2 \
+  --max-section-bridge-candidates 2 \
+  --max-semantic-bridge-candidates 2 \
+  --context-judge-threshold 0.65 \
+  --max-goldens-per-context 1 \
+  --max-concurrent 1 \
+  --include-expected-output
+```
 
-## 输出
+### 4. 弱多文档生成，exploratory 模式
 
-每次运行会写到：
+```bash
+source .venv/bin/activate
+PYTHONPATH=experiments/deepeval_oe_test/vendor \
+python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
+  --split dev \
+  --max-docs 10 \
+  --pair-pool-mode cluster_topk \
+  --top-k-related-docs 5 \
+  --cluster-similarity-threshold 0.42 \
+  --doc-pair-keep-mode exploratory \
+  --max-kept-related-docs 2 \
+  --doc-pair-judge-threshold 0.68 \
+  --doc-pair-exploratory-threshold 0.40 \
+  --max-cross-doc-bridge-candidates 2 \
+  --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
+  --max-contexts-per-document 4 \
+  --max-local-candidates 2 \
+  --max-section-bridge-candidates 2 \
+  --max-semantic-bridge-candidates 2 \
+  --context-judge-threshold 0.65 \
+  --skip-synthesis
+```
 
-`experiments/qasper_synth_baseline/runs/<run_name>/`
+## 关键输出文件
 
-其中包括：
+主 synthesis 运行目录下会写：
 
 - `paragraph_chunks.jsonl`
 - `filtered_paragraphs.jsonl`
+- `doc_profiles.jsonl`
+- `judged_doc_pairs.jsonl`
+- `filtered_related_docs.json`
+- `filtered_related_docs_strict.json`
+- `filtered_related_docs_exploratory.json`
+- `cluster_members_by_doc.json`
 - `candidate_contexts.jsonl`
 - `judged_contexts.jsonl`
 - `selected_contexts.jsonl`
@@ -119,113 +277,27 @@ python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
 - `candidate_contexts.jsonl`
   - 包含 `local_chain / section_bridge / semantic_bridge / cross_doc_bridge`
 - `selected_contexts.jsonl`
-  - 包含 selector 最终保留的 contexts，以及分析用硬特征：
-    `source_doc_ids`
-    `num_unique_sections`
-    `is_cross_section`
-    `is_same_section`
-    `num_paragraphs`
-    `max_section_distance`
+  - 包含 `source_doc_ids`
+  - 包含硬特征：
+    - `num_unique_sections`
+    - `is_cross_section`
+    - `is_same_section`
+    - `num_paragraphs`
+    - `max_section_distance`
 
-## 环境变量
+## 当前真实状态
 
-脚本会读取仓库根目录 `.env`，当前至少需要：
+当前代码状态是：
 
-- `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
-- `OPENAI_EVAL_MODEL`
+- `run_qasper_doc_pair_judge.py`
+  - 支持 `global_topk / cluster_topk / seed_recall`
+  - 支持 strict / exploratory 双阈值输出
+- `run_qasper_paragraph_synth.py`
+  - 已经支持 `--doc-pair-keep-mode strict|exploratory`
+  - 默认消费 strict pair
 
-当前验证通过的推荐组合是：
+当前推荐的工作顺序：
 
-- `OPENAI_BASE_URL=https://timesniper.club`
-- `OPENAI_EVAL_MODEL=claude-haiku-4-5`
-- 本地 embedding 目录：`models/BAAI_bge-small-en-v1.5`
-
-如果使用远程 embedding，默认模型是：
-
-- `text-embedding-3-small`
-
-但 `timesniper.club` 当前不提供 `deepeval` 支持的 OpenAI embedding 模型，因此推荐使用：
-
-- `--local-embedding-model-path models/BAAI_bge-small-en-v1.5`
-
-如果需要也可以通过 `--embedding-model` 覆盖远程 embedding 模型，或者通过 `--max-concurrent` 把生成并发压低到 `1` 以适配不稳定端点。
-
-如果你想显式指定当前验证通过的配置，可以直接传：
-
-```bash
-source .venv/bin/activate
-PYTHONPATH=experiments/deepeval_oe_test/vendor \
-python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
-  --split dev \
-  --doc-id 1503.00841 \
-  --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
-  --judge-model claude-haiku-4-5 \
-  --base-url https://timesniper.club \
-  --api-key "$OPENAI_API_KEY" \
-  --max-contexts-per-document 2 \
-  --max-context-size 3 \
-  --max-goldens-per-context 1 \
-  --max-concurrent 1 \
-  --include-expected-output
-```
-
-## 弱多文档模式
-
-当前已经支持一版弱多文档路径：
-
-1. 先用 title + summary paragraph embedding 找相似论文
-2. 每篇 anchor doc 只和 top-k 相似论文组成小组
-3. 在原有 single-doc context 之外，增加 `cross_doc_bridge`
-
-当前 `cross_doc_bridge` 支持的模式包括：
-
-- `problem -> method`
-- `method -> conclusion`
-- `concept bridge`
-
-推荐的最小 multi-doc 实验：
-
-```bash
-source .venv/bin/activate
-PYTHONPATH=experiments/deepeval_oe_test/vendor \
-python experiments/qasper_synth_baseline/run_qasper_paragraph_synth.py \
-  --split dev \
-  --max-docs 5 \
-  --top-k-related-docs 2 \
-  --max-cross-doc-bridge-candidates 2 \
-  --local-embedding-model-path models/BAAI_bge-small-en-v1.5 \
-  --max-contexts-per-document 4 \
-  --max-local-candidates 2 \
-  --max-section-bridge-candidates 2 \
-  --max-semantic-bridge-candidates 2 \
-  --context-judge-threshold 0.65 \
-  --max-context-size 3 \
-  --max-goldens-per-context 1 \
-  --max-concurrent 1 \
-  --include-expected-output
-```
-
-多文档时：
-
-- `selected_contexts.jsonl` 里的 `source_doc_ids` 会显示参与 context 的文档集合
-- `goldens.jsonl` 里的 `source_file` 会写成 `docA+docB`
-
-## 当前状态
-
-当前已经验证以下运行成功：
-
-- `split=dev`
-- `doc_id=1503.00841`
-- run 目录：
-  `experiments/qasper_synth_baseline/runs/dev_single_doc_timesniper_haiku_localbge/`
-
-当前也已经验证新的结构化 context 前半段跑通：
-
-- run 目录：
-  `experiments/qasper_synth_baseline/runs/dev_single_doc_structured_ctx_smoke_v2/`
-
-当前也已经验证新的结构化 context + synthesis 单文档完整跑通：
-
-- run 目录：
-  `experiments/qasper_synth_baseline/runs/dev_single_doc_structured_ctx_full_v2/`
+1. 先跑 `run_qasper_doc_pair_judge.py`
+2. 看 `judged_doc_pairs.jsonl`
+3. 只有当文档对真的值得桥接时，再继续 paragraph-level cross-doc candidate 和 synthesis

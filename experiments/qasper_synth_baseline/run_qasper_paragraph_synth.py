@@ -662,6 +662,12 @@ def parse_args() -> argparse.Namespace:
         help="Maximum judged related documents to keep per anchor document.",
     )
     parser.add_argument(
+        "--doc-pair-keep-mode",
+        choices=["strict", "exploratory"],
+        default="strict",
+        help="Which doc-pair retention mode to consume in the main synthesis pipeline.",
+    )
+    parser.add_argument(
         "--context-judge-threshold",
         type=float,
         default=0.65,
@@ -740,6 +746,12 @@ def main() -> int:
     filtered_related_docs_map = {
         doc_id: [] for doc_id in sorted(chunks_by_doc.keys())
     }
+    filtered_related_docs_strict_map = {
+        doc_id: [] for doc_id in sorted(chunks_by_doc.keys())
+    }
+    filtered_related_docs_exploratory_map = {
+        doc_id: [] for doc_id in sorted(chunks_by_doc.keys())
+    }
 
     filtered_chunks_by_doc = {
         doc_id: qasper_context_builder.coarse_filter_paragraphs(chunks)
@@ -793,7 +805,8 @@ def main() -> int:
         for doc_id in sorted(filtered_chunks_by_doc):
             anchor_profile = doc_profiles[doc_id]
             related_doc_ids = similar_doc_groups.get(doc_id, [])
-            kept_pairs = []
+            kept_pairs_strict = []
+            kept_pairs_exploratory = []
             for candidate_doc_id in related_doc_ids:
                 judged = doc_pair_judge.judge_pair(
                     anchor_profile,
@@ -801,12 +814,28 @@ def main() -> int:
                 )
                 judged_doc_pairs.append(judged)
                 if judged.should_keep_strict:
-                    kept_pairs.append(judged)
-            kept_pairs.sort(key=lambda pair: pair.overall_score, reverse=True)
-            filtered_related_docs_map[doc_id] = [
+                    kept_pairs_strict.append(judged)
+                if judged.should_keep_exploratory:
+                    kept_pairs_exploratory.append(judged)
+            kept_pairs_strict.sort(key=lambda pair: pair.overall_score, reverse=True)
+            kept_pairs_exploratory.sort(
+                key=lambda pair: pair.overall_score, reverse=True
+            )
+            filtered_related_docs_strict_map[doc_id] = [
                 pair.candidate_doc_id
-                for pair in kept_pairs[: max(0, args.max_kept_related_docs)]
+                for pair in kept_pairs_strict[: max(0, args.max_kept_related_docs)]
             ]
+            filtered_related_docs_exploratory_map[doc_id] = [
+                pair.candidate_doc_id
+                for pair in kept_pairs_exploratory[
+                    : max(0, args.max_kept_related_docs)
+                ]
+            ]
+            filtered_related_docs_map[doc_id] = (
+                filtered_related_docs_exploratory_map[doc_id]
+                if args.doc_pair_keep_mode == "exploratory"
+                else filtered_related_docs_strict_map[doc_id]
+            )
     elif filtered_chunks_by_doc:
         doc_profiles = qasper_context_builder.build_doc_profiles(
             filtered_chunks_by_doc
@@ -863,6 +892,16 @@ def main() -> int:
         run_dir / "judged_doc_pairs.jsonl",
         (asdict(pair) for pair in judged_doc_pairs),
     )
+    write_json(run_dir / "filtered_related_docs.json", filtered_related_docs_map)
+    write_json(
+        run_dir / "filtered_related_docs_strict.json",
+        filtered_related_docs_strict_map,
+    )
+    write_json(
+        run_dir / "filtered_related_docs_exploratory.json",
+        filtered_related_docs_exploratory_map,
+    )
+    write_json(run_dir / "cluster_members_by_doc.json", cluster_members_by_doc)
     write_jsonl(
         run_dir / "candidate_contexts.jsonl",
         (asdict(candidate) for candidate in candidate_contexts),
@@ -913,6 +952,7 @@ def main() -> int:
         "doc_pair_judge_threshold": args.doc_pair_judge_threshold,
         "doc_pair_exploratory_threshold": args.doc_pair_exploratory_threshold,
         "max_kept_related_docs": args.max_kept_related_docs,
+        "doc_pair_keep_mode": args.doc_pair_keep_mode,
         "context_judge_threshold": args.context_judge_threshold,
         "pair-pool-mode": args.pair_pool_mode,
         "top_k_related_docs": args.top_k_related_docs,

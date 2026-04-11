@@ -1,0 +1,23 @@
+{
+  "split": "dev",
+  "max_docs": 10,
+  "doc_ids": null,
+  "processed_docs": 10,
+  "paragraph_count": 568,
+  "doc_profile_count": 10,
+  "judged_doc_pair_count": 50,
+  "kept_doc_pair_count": 0,
+  "exploratory_kept_doc_pair_count": 3,
+  "pair_pool_mode": "cluster_topk",
+  "top_k_related_docs": 5,
+  "cluster_similarity_threshold": 0.42,
+  "seed_doc_id": null,
+  "seed_top_k_candidates": 20,
+  "seed_recall_doc_count": 0,
+  "max_kept_related_docs": 2,
+  "doc_pair_judge_threshold": 0.68,
+  "doc_pair_exploratory_threshold": 0.4,
+  "judge_model": "claude-haiku-4-5",
+  "embedding_model": "/data/coding/GraphRAG-Bench/models/BAAI_bge-small-en-v1.5",
+  "base_url": "https://timesniper.club/v1"
+}
