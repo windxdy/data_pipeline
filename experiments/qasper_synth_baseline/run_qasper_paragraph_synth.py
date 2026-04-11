@@ -615,6 +615,29 @@ def parse_args() -> argparse.Namespace:
         help="Enable weak multi-doc mode by attaching top-k similar documents to each anchor doc.",
     )
     parser.add_argument(
+        "--pair-pool-mode",
+        choices=["global_topk", "cluster_topk", "seed_recall"],
+        default="global_topk",
+        help="How to build document candidates before doc-pair judge.",
+    )
+    parser.add_argument(
+        "--cluster-similarity-threshold",
+        type=float,
+        default=0.42,
+        help="Similarity threshold for topic clusters in cluster_topk mode.",
+    )
+    parser.add_argument(
+        "--seed-doc-id",
+        default=None,
+        help="Seed doc id for seed_recall mode.",
+    )
+    parser.add_argument(
+        "--seed-top-k-candidates",
+        type=int,
+        default=20,
+        help="How many nearest docs to recall for the seed in seed_recall mode.",
+    )
+    parser.add_argument(
         "--max-cross-doc-bridge-candidates",
         type=int,
         default=0,
@@ -625,6 +648,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.68,
         help="Minimum overall score for keeping a related document pair for cross-doc candidate generation.",
+    )
+    parser.add_argument(
+        "--doc-pair-exploratory-threshold",
+        type=float,
+        default=0.40,
+        help="Exploratory threshold for weak-but-possibly-usable document pairs.",
     )
     parser.add_argument(
         "--max-kept-related-docs",
@@ -722,18 +751,44 @@ def main() -> int:
     similar_doc_groups = {
         doc_id: [] for doc_id in sorted(filtered_chunks_by_doc.keys())
     }
+    cluster_members_by_doc = {
+        doc_id: [doc_id] for doc_id in sorted(filtered_chunks_by_doc.keys())
+    }
+    seed_recall_docs = []
     if args.top_k_related_docs > 0 and len(filtered_chunks_by_doc) > 1:
         doc_profiles = qasper_context_builder.build_doc_profiles(
             filtered_chunks_by_doc
         )
-        similar_doc_groups = qasper_context_builder.group_similar_docs(
-            profiles=doc_profiles,
-            embedder=embedding_model,
-            top_k_related_docs=args.top_k_related_docs,
-        )
+        if args.pair_pool_mode == "cluster_topk":
+            similar_doc_groups, cluster_members_by_doc, _ = (
+                qasper_context_builder.group_similar_docs_in_clusters(
+                    profiles=doc_profiles,
+                    embedder=embedding_model,
+                    top_k_related_docs=args.top_k_related_docs,
+                    cluster_similarity_threshold=args.cluster_similarity_threshold,
+                )
+            )
+        elif args.pair_pool_mode == "seed_recall":
+            if not args.seed_doc_id:
+                raise SystemExit("--seed-doc-id is required for seed_recall mode.")
+            similar_doc_groups, seed_recall_docs = (
+                qasper_context_builder.build_seed_recall_groups(
+                    profiles=doc_profiles,
+                    embedder=embedding_model,
+                    seed_doc_id=args.seed_doc_id,
+                    top_k_candidates=args.seed_top_k_candidates,
+                )
+            )
+        else:
+            similar_doc_groups = qasper_context_builder.group_similar_docs(
+                profiles=doc_profiles,
+                embedder=embedding_model,
+                top_k_related_docs=args.top_k_related_docs,
+            )
         doc_pair_judge = qasper_doc_pair_judge.DocPairJudge(
             critic_model=critic_model,
             keep_threshold=args.doc_pair_judge_threshold,
+            exploratory_keep_threshold=args.doc_pair_exploratory_threshold,
         )
         for doc_id in sorted(filtered_chunks_by_doc):
             anchor_profile = doc_profiles[doc_id]
@@ -745,7 +800,7 @@ def main() -> int:
                     doc_profiles[candidate_doc_id],
                 )
                 judged_doc_pairs.append(judged)
-                if judged.should_keep:
+                if judged.should_keep_strict:
                     kept_pairs.append(judged)
             kept_pairs.sort(key=lambda pair: pair.overall_score, reverse=True)
             filtered_related_docs_map[doc_id] = [
@@ -835,7 +890,10 @@ def main() -> int:
         "doc_profile_count": len(doc_profiles),
         "judged_doc_pair_count": len(judged_doc_pairs),
         "kept_doc_pair_count": sum(
-            1 for pair in judged_doc_pairs if pair.should_keep
+            1 for pair in judged_doc_pairs if pair.should_keep_strict
+        ),
+        "exploratory_kept_doc_pair_count": sum(
+            1 for pair in judged_doc_pairs if pair.should_keep_exploratory
         ),
         "candidate_context_count": len(candidate_contexts),
         "judged_context_count": len(judged_contexts),
@@ -853,9 +911,15 @@ def main() -> int:
         "context_quality_threshold": args.context_quality_threshold,
         "context_similarity_threshold": args.context_similarity_threshold,
         "doc_pair_judge_threshold": args.doc_pair_judge_threshold,
+        "doc_pair_exploratory_threshold": args.doc_pair_exploratory_threshold,
         "max_kept_related_docs": args.max_kept_related_docs,
         "context_judge_threshold": args.context_judge_threshold,
+        "pair-pool-mode": args.pair_pool_mode,
         "top_k_related_docs": args.top_k_related_docs,
+        "cluster_similarity_threshold": args.cluster_similarity_threshold,
+        "seed_doc_id": args.seed_doc_id,
+        "seed_top_k_candidates": args.seed_top_k_candidates,
+        "seed_recall_doc_count": len(seed_recall_docs),
         "max_cross_doc_bridge_candidates": args.max_cross_doc_bridge_candidates,
         "skip_synthesis": args.skip_synthesis,
     }

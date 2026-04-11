@@ -35,12 +35,20 @@ class JudgedDocPair:
     bridge_type: str
     reason: str
     should_keep: bool
+    should_keep_strict: bool
+    should_keep_exploratory: bool
 
 
 class DocPairJudge:
-    def __init__(self, critic_model, keep_threshold: float = 0.68):
+    def __init__(
+        self,
+        critic_model,
+        keep_threshold: float = 0.68,
+        exploratory_keep_threshold: float = 0.40,
+    ):
         self.critic_model = critic_model
         self.keep_threshold = keep_threshold
+        self.exploratory_keep_threshold = exploratory_keep_threshold
 
     def judge_pair(
         self,
@@ -50,9 +58,14 @@ class DocPairJudge:
         prompt = build_doc_pair_judge_prompt(anchor, candidate)
         response = self.critic_model.generate(prompt, schema=DocPairJudgeResponse)
         overall_score = compute_overall_score(response)
-        should_keep = overall_score >= self.keep_threshold and (
+        should_keep_strict = overall_score >= self.keep_threshold and (
             response.same_task_score >= 0.55
             or response.concept_overlap_score >= 0.70
+        )
+        should_keep_exploratory = overall_score >= self.exploratory_keep_threshold and (
+            response.bridgeability_score >= 0.30
+            or response.concept_overlap_score >= 0.40
+            or response.same_task_score >= 0.30
         )
         return JudgedDocPair(
             anchor_doc_id=anchor.doc_id,
@@ -68,7 +81,9 @@ class DocPairJudge:
             shared_concepts=[concept.strip() for concept in response.shared_concepts if concept.strip()],
             bridge_type=response.bridge_type.strip(),
             reason=response.reason.strip(),
-            should_keep=should_keep,
+            should_keep=should_keep_strict,
+            should_keep_strict=should_keep_strict,
+            should_keep_exploratory=should_keep_exploratory,
         )
 
 
@@ -111,6 +126,11 @@ JSON schema:
 Anchor paper:
 Doc ID: {anchor.doc_id}
 Title: {anchor.title}
+Task: {anchor.task}
+Problem: {anchor.problem}
+Method family: {anchor.method_family}
+Datasets/resources: {anchor.datasets_or_resources}
+Key concepts: {anchor.key_concepts}
 Summary: {anchor.summary_text}
 Keywords: {anchor.keywords}
 Sections: {anchor.section_titles}
@@ -118,6 +138,11 @@ Sections: {anchor.section_titles}
 Candidate paper:
 Doc ID: {candidate.doc_id}
 Title: {candidate.title}
+Task: {candidate.task}
+Problem: {candidate.problem}
+Method family: {candidate.method_family}
+Datasets/resources: {candidate.datasets_or_resources}
+Key concepts: {candidate.key_concepts}
 Summary: {candidate.summary_text}
 Keywords: {candidate.keywords}
 Sections: {candidate.section_titles}

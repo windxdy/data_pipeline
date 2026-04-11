@@ -74,6 +74,11 @@ class DocProfile:
     summary_text: str
     keywords: List[str]
     section_titles: List[str]
+    task: str
+    problem: str
+    method_family: List[str]
+    datasets_or_resources: List[str]
+    key_concepts: List[str]
 
 
 def iter_paragraph_chunks(
@@ -307,17 +312,49 @@ def build_doc_profiles(
         section_titles = _ordered_unique(
             [chunk.path for chunk in ordered if chunk.path]
         )
-        keywords = _extract_profile_keywords(
-            " ".join([title, summary_text] + section_titles)
-        )
+        profile_text = " ".join([title, summary_text] + section_titles)
+        keywords = _extract_profile_keywords(profile_text)
+        task = _infer_task(title, summary_text, section_titles)
+        problem = _infer_problem(summary_text, ordered)
+        method_family = _infer_method_family(summary_text, section_titles, ordered)
+        datasets_or_resources = _infer_datasets_or_resources(summary_text, ordered)
+        key_concepts = _ordered_unique(
+            keywords + _extract_profile_keywords(summary_text, limit=6)
+        )[:10]
         profiles[doc_id] = DocProfile(
             doc_id=doc_id,
             title=title,
             summary_text=summary_text,
             keywords=keywords,
             section_titles=section_titles,
+            task=task,
+            problem=problem,
+            method_family=method_family,
+            datasets_or_resources=datasets_or_resources,
+            key_concepts=key_concepts,
         )
     return profiles
+
+
+def build_profile_text(profile: DocProfile) -> str:
+    return (
+        f"Title: {profile.title}\n"
+        f"Task: {profile.task}\n"
+        f"Problem: {profile.problem}\n"
+        f"Method family: {', '.join(profile.method_family)}\n"
+        f"Datasets/resources: {', '.join(profile.datasets_or_resources)}\n"
+        f"Key concepts: {', '.join(profile.key_concepts)}\n"
+        f"Summary:\n{profile.summary_text}"
+    )
+
+
+def embed_doc_profiles(
+    profiles: Dict[str, DocProfile],
+    embedder,
+) -> Tuple[List[str], List[List[float]]]:
+    doc_ids = list(profiles.keys())
+    texts = [build_profile_text(profiles[doc_id]) for doc_id in doc_ids]
+    return doc_ids, embedder.embed_texts(texts)
 
 
 def group_similar_docs(
@@ -328,12 +365,7 @@ def group_similar_docs(
     if top_k_related_docs <= 0 or len(profiles) <= 1:
         return {doc_id: [] for doc_id in profiles}
 
-    doc_ids = list(profiles.keys())
-    texts = [
-        f"Title: {profiles[doc_id].title}\nSummary:\n{profiles[doc_id].summary_text}"
-        for doc_id in doc_ids
-    ]
-    embeddings = embedder.embed_texts(texts)
+    doc_ids, embeddings = embed_doc_profiles(profiles, embedder)
     related: Dict[str, List[str]] = {}
     for i, doc_id in enumerate(doc_ids):
         scored = []
@@ -345,6 +377,110 @@ def group_similar_docs(
         scored.sort(reverse=True)
         related[doc_id] = [other for _, other in scored[:top_k_related_docs]]
     return related
+
+
+def build_similarity_rankings(
+    profiles: Dict[str, DocProfile],
+    embedder,
+) -> Tuple[Dict[str, List[Tuple[float, str]]], Dict[str, List[float]]]:
+    if not profiles:
+        return {}, {}
+
+    doc_ids, embeddings = embed_doc_profiles(profiles, embedder)
+    embedding_map = {doc_id: embeddings[idx] for idx, doc_id in enumerate(doc_ids)}
+    rankings: Dict[str, List[Tuple[float, str]]] = {}
+    for i, doc_id in enumerate(doc_ids):
+        scored = []
+        for j, other_doc_id in enumerate(doc_ids):
+            if i == j:
+                continue
+            scored.append((cosine_similarity(embeddings[i], embeddings[j]), other_doc_id))
+        scored.sort(reverse=True)
+        rankings[doc_id] = scored
+    return rankings, embedding_map
+
+
+def build_topic_clusters(
+    profiles: Dict[str, DocProfile],
+    embedder,
+    similarity_threshold: float = 0.42,
+) -> Tuple[Dict[str, List[str]], Dict[str, int], Dict[int, List[str]]]:
+    rankings, _ = build_similarity_rankings(profiles, embedder)
+    adjacency: Dict[str, List[str]] = {doc_id: [] for doc_id in profiles}
+    for doc_id, scored in rankings.items():
+        for similarity, other_doc_id in scored:
+            if similarity < similarity_threshold:
+                break
+            adjacency[doc_id].append(other_doc_id)
+
+    cluster_by_doc: Dict[str, int] = {}
+    members_by_cluster: Dict[int, List[str]] = {}
+    next_cluster_id = 0
+    for doc_id in profiles:
+        if doc_id in cluster_by_doc:
+            continue
+        stack = [doc_id]
+        members = []
+        while stack:
+            current = stack.pop()
+            if current in cluster_by_doc:
+                continue
+            cluster_by_doc[current] = next_cluster_id
+            members.append(current)
+            for neighbor in adjacency.get(current, []):
+                if neighbor not in cluster_by_doc:
+                    stack.append(neighbor)
+            for other_doc_id, other_neighbors in adjacency.items():
+                if current in other_neighbors and other_doc_id not in cluster_by_doc:
+                    stack.append(other_doc_id)
+        members_by_cluster[next_cluster_id] = sorted(members)
+        next_cluster_id += 1
+    cluster_members_by_doc = {
+        doc_id: members_by_cluster[cluster_by_doc[doc_id]]
+        for doc_id in profiles
+    }
+    return cluster_members_by_doc, cluster_by_doc, members_by_cluster
+
+
+def group_similar_docs_in_clusters(
+    profiles: Dict[str, DocProfile],
+    embedder,
+    top_k_related_docs: int,
+    cluster_similarity_threshold: float = 0.42,
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, int]]:
+    rankings, _ = build_similarity_rankings(profiles, embedder)
+    cluster_members_by_doc, cluster_by_doc, _ = build_topic_clusters(
+        profiles=profiles,
+        embedder=embedder,
+        similarity_threshold=cluster_similarity_threshold,
+    )
+    related: Dict[str, List[str]] = {}
+    for doc_id, scored in rankings.items():
+        cluster_members = set(cluster_members_by_doc.get(doc_id, []))
+        related[doc_id] = [
+            other_doc_id
+            for _, other_doc_id in scored
+            if other_doc_id in cluster_members
+        ][:top_k_related_docs]
+    return related, cluster_members_by_doc, cluster_by_doc
+
+
+def build_seed_recall_groups(
+    profiles: Dict[str, DocProfile],
+    embedder,
+    seed_doc_id: str,
+    top_k_candidates: int,
+) -> Tuple[Dict[str, List[str]], List[str]]:
+    if seed_doc_id not in profiles:
+        raise ValueError(f"Seed doc id not found: {seed_doc_id}")
+    rankings, _ = build_similarity_rankings(profiles, embedder)
+    recalled = [
+        other_doc_id
+        for _, other_doc_id in rankings.get(seed_doc_id, [])
+    ][:top_k_candidates]
+    related = {doc_id: [] for doc_id in profiles}
+    related[seed_doc_id] = recalled
+    return related, [seed_doc_id] + recalled
 
 
 def build_cross_doc_bridge_candidates(
@@ -562,6 +698,114 @@ def _extract_profile_keywords(text: str, limit: int = 8) -> List[str]:
         counts[token] += 1
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     return [token for token, _ in ranked[:limit]]
+
+
+def _infer_task(title: str, summary_text: str, section_titles: List[str]) -> str:
+    text = " ".join([title, summary_text] + section_titles).lower()
+    task_patterns = [
+        ("question answering", "question answering"),
+        ("dialog systems", "dialog systems"),
+        ("text classification", "text classification"),
+        ("argumentation mining", "argumentation mining"),
+        ("summarization evaluation", "summarization evaluation"),
+        ("summarization", "summarization"),
+        ("semantic role induction", "semantic role induction"),
+        ("semantic role labeling", "semantic role labeling"),
+        ("prepositional attachment disambiguation", "prepositional attachment disambiguation"),
+        ("document clustering", "document clustering"),
+        ("quality evaluation", "text quality evaluation"),
+        ("persuasion prediction", "persuasion prediction"),
+        ("debate analysis", "debate analysis"),
+    ]
+    for pattern, label in task_patterns:
+        if pattern in text:
+            return label
+    keywords = _extract_profile_keywords(text, limit=4)
+    return " / ".join(keywords) if keywords else "unknown NLP task"
+
+
+def _infer_problem(summary_text: str, chunks: List[ParagraphChunk]) -> str:
+    for chunk in chunks:
+        lowered = chunk.paragraph_text.lower()
+        if any(token in lowered for token in ("we address", "we study", "we investigate", "this paper", "we propose")):
+            return _truncate_sentence(chunk.paragraph_text)
+    return _truncate_sentence(summary_text)
+
+
+def _infer_method_family(
+    summary_text: str,
+    section_titles: List[str],
+    chunks: List[ParagraphChunk],
+) -> List[str]:
+    text = " ".join([summary_text] + section_titles + [chunk.paragraph_text for chunk in chunks[:6]]).lower()
+    methods = []
+    method_patterns = [
+        ("bayesian", "bayesian modeling"),
+        ("embedding", "embedding-based"),
+        ("word embeddings", "embedding-based"),
+        ("encoder-decoder", "encoder-decoder"),
+        ("attention", "attention-based"),
+        ("classification", "classification"),
+        ("clustering", "clustering"),
+        ("regularization", "regularization"),
+        ("generalized expectation", "generalized expectation"),
+        ("semantic fingerprint", "semantic fingerprint"),
+        ("alignment", "alignment-based"),
+        ("dialog", "dialog-based"),
+        ("annotation", "annotation/labeling"),
+    ]
+    for pattern, label in method_patterns:
+        if pattern in text and label not in methods:
+            methods.append(label)
+    return methods[:6] or ["unspecified NLP method"]
+
+
+def _infer_datasets_or_resources(
+    summary_text: str,
+    chunks: List[ParagraphChunk],
+) -> List[str]:
+    text = " ".join([summary_text] + [chunk.paragraph_text for chunk in chunks[:8]])
+    explicit_resources = []
+    lowered = text.lower()
+    canonical_markers = [
+        ("freebase", "Freebase"),
+        ("wikidata", "Wikidata"),
+        ("wikipedia", "Wikipedia"),
+        ("rouge", "ROUGE"),
+        ("qasper", "QASPER"),
+        ("oxford-style debate", "Oxford-style debates"),
+        ("oxford style debate", "Oxford-style debates"),
+        ("knowledge base", "knowledge base"),
+        ("parallel corpora", "parallel corpora"),
+        ("comparable corpora", "comparable corpora"),
+        ("scientific articles", "scientific articles"),
+        ("academic texts", "academic texts"),
+        ("medical articles", "medical articles"),
+        ("web discourse", "web discourse"),
+        ("user-generated web discourse", "user-generated web discourse"),
+    ]
+    for marker, label in canonical_markers:
+        if marker in lowered:
+            explicit_resources.append(label)
+
+    phrase_matches = re.findall(
+        r"\b([A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,3}\s+(?:dataset|datasets|corpus|corpora|benchmark|benchmarks|kb|article|articles|debates))\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    explicit_resources.extend(match.strip() for match in phrase_matches)
+    return _ordered_unique(explicit_resources)[:6]
+
+
+def _extract_named_resources(text: str) -> List[str]:
+    return []
+
+
+def _truncate_sentence(text: str, limit: int = 240) -> str:
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + "..."
 
 
 def _section_role(section_path: str) -> str:
